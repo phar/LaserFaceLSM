@@ -39,6 +39,10 @@
       LASER:CH<n>:RAMP:MA?         -> query current ramp value
       LASER:CH<n>:FB?              -> read measured current (mA) from feedback ADC
       LASER:CH<n>:FB:RAW?          -> read raw feedback ADC value
+      LASER:CH<n>:FAULT?           -> 1 if the channel was auto-disabled by the
+                                      open-diode detector; cleared by EN 1, ARM 1,
+                                      FAULT:CLEAR, or RESETCFG
+      LASER:CH<n>:FAULT:CLEAR      -> manually clear fault latch
       LASER:MCP?                   -> dump DAC/EEPROM codes
       LASER:I2C:SCAN?              -> I2C bus scan
 
@@ -122,6 +126,19 @@ static const uint16_t ADC_QUIET_US     = 2500;
 static const float    COOL_INTEG_MAX   = 20.0f;
 static const float    COOL_DECAY       = 0.80f;
 static const float    READY_HYST_C     = 0.20f;
+
+// ===================== OPEN-DIODE (LASER FAULT) DETECTION =====================
+// Safety: if a channel is armed+enabled and has had time to reach its
+// commanded current, but the feedback ADC reads ~0 mA, the laser diode is
+// disconnected or blown. Auto-disable the channel so the user must
+// explicitly re-enable it — which ramps from 0 instead of hitting the
+// reconnected diode with full commanded current.
+static const uint32_t OPEN_DETECT_MS        = 200;    // tick rate (one channel per tick)
+static const uint32_t OPEN_FAULT_MS         = 300;    // must look "open" this long before tripping
+static const uint32_t OPEN_SETTLE_MS        = 200;    // grace period after ramp reaches target
+static const float    OPEN_THRESHOLD_FRAC   = 0.30f;  // measured < 30% of target → open
+static const float    OPEN_THRESHOLD_MIN_MA = 2.0f;   // absolute floor (≈1 ADC LSB at 1.1V ref)
+static const float    OPEN_MIN_TARGET_MA    = 3.0f;   // don't monitor targets below this (noise floor)
 
 // ===================== MCP4728 MINIMAL DRIVER =====================
 // Inline I2C driver to avoid Adafruit lib (saves RAM on Nano)
@@ -207,6 +224,11 @@ static LaserState lrt[LASER_NUM_CH];
 static ThermState trt[2];
 static uint32_t startupMs;
 
+// Open-diode detection state (per channel)
+static uint32_t g_open_pending_since[LASER_NUM_CH] = {0, 0, 0, 0};  // millis() of first "looks open" reading
+static uint32_t g_at_target_since[LASER_NUM_CH]    = {0, 0, 0, 0};  // millis() since ramp first reached target
+static uint8_t  g_fault_latched[LASER_NUM_CH]      = {0, 0, 0, 0};  // set when a channel was auto-disabled
+
 // ===================== DEFAULTS =====================
 static void setDefaults() {
   cfg.magic = EEPROM_MAGIC;
@@ -239,6 +261,11 @@ static void resetRuntime() {
   for (uint8_t i = 0; i < LASER_NUM_CH; i++) lrt[i].ramp_ma = 0.0f;
   for (uint8_t i = 0; i < 2; i++) {
     trt[i] = {0, NAN, 0, 0, 0, 0, 0, false};
+  }
+  for (uint8_t i = 0; i < LASER_NUM_CH; i++) {
+    g_open_pending_since[i] = 0;
+    g_at_target_since[i]    = 0;
+    g_fault_latched[i]      = 0;
   }
   mcp_fast_write(0, 0, 0, 0);
   digitalWrite(KILL_PIN, LOW);
@@ -314,6 +341,91 @@ static void laserForceOff() {
   for (uint8_t i = 0; i < LASER_NUM_CH; i++) { cfg.laser[i].enabled = 0; lrt[i].ramp_ma = 0.0f; }
   mcp_fast_write(0, 0, 0, 0);
   digitalWrite(KILL_PIN, LOW);
+}
+
+// Shared helper: sample FB ADC (current through sense resistor) for one
+// channel, handling the analog-reference dance. Used by both the FB? SCPI
+// handler and the open-diode detector.
+static float sampleLaserFbMa(uint8_t idx) {
+  analogReference(INTERNAL);
+  analogRead(FB_PIN[idx]);           // throwaway after ref switch
+  delayMicroseconds(ADC_QUIET_US);
+  float adc = sampleAdc(FB_PIN[idx]);
+  analogReference(DEFAULT);
+  analogRead(TH1_PIN);               // resettle for thermistor reads
+  float v = adc * FB_VREF / 1023.0f;
+  return v / FB_RSENSE * 1000.0f;
+}
+
+// Open-diode detector — round-robins one channel per tick (every OPEN_DETECT_MS).
+// Call at OPEN_DETECT_MS rate from loop(). Each channel ends up getting checked
+// roughly every (OPEN_DETECT_MS * LASER_NUM_CH) ms.
+static void openDetectTick() {
+  static uint8_t ch = 0;
+  uint8_t idx = ch;
+  ch = (ch + 1) % LASER_NUM_CH;
+
+  uint32_t now = millis();
+
+  // Only monitor if we're actually driving current and have finished startup.
+  if (!g_mcp_ok ||
+      !cfg.laser_armed ||
+      !cfg.laser[idx].enabled ||
+      (now - startupMs) < STARTUP_HOLD_MS) {
+    g_open_pending_since[idx] = 0;
+    g_at_target_since[idx]    = 0;
+    return;
+  }
+
+  float target = cfg.laser[idx].target_ma;
+  if (target < OPEN_MIN_TARGET_MA) {
+    // Target too small to distinguish from ADC noise — can't meaningfully detect open.
+    g_open_pending_since[idx] = 0;
+    g_at_target_since[idx]    = 0;
+    return;
+  }
+
+  // Require ramp to have reached (or re-reached) the target before we sample.
+  // Handles both ramp-up from 0 and ramp-down to a new lower target.
+  float settle_ma = target * 0.10f;
+  if (settle_ma < 1.0f) settle_ma = 1.0f;
+  float diff = fabs(lrt[idx].ramp_ma - target);
+  if (diff > settle_ma) {
+    g_at_target_since[idx]    = 0;
+    g_open_pending_since[idx] = 0;
+    return;
+  }
+  if (g_at_target_since[idx] == 0) g_at_target_since[idx] = now;
+  if ((now - g_at_target_since[idx]) < OPEN_SETTLE_MS) {
+    g_open_pending_since[idx] = 0;
+    return;
+  }
+
+  // Sample feedback. ~4-5ms, includes quiet-PWM ADC dance.
+  float measured = sampleLaserFbMa(idx);
+
+  // Threshold: 30% of target, but never less than OPEN_THRESHOLD_MIN_MA.
+  float thr = target * OPEN_THRESHOLD_FRAC;
+  if (thr < OPEN_THRESHOLD_MIN_MA) thr = OPEN_THRESHOLD_MIN_MA;
+
+  if (measured < thr) {
+    if (g_open_pending_since[idx] == 0) g_open_pending_since[idx] = now;
+    if ((now - g_open_pending_since[idx]) >= OPEN_FAULT_MS) {
+      // TRIP. Disable the channel and zero the DAC immediately (don't wait
+      // for the next laserTick). The fault state is exposed via FAULT? and
+      // STATUS? — we deliberately don't print unsolicited serial output,
+      // since the host driver is strict command/response and would
+      // misinterpret a fault line as the reply to an in-flight query.
+      cfg.laser[idx].enabled = 0;
+      lrt[idx].ramp_ma       = 0.0f;
+      mcp_set_channel(idx, 0);
+      g_fault_latched[idx]   = 1;
+      g_open_pending_since[idx] = 0;
+      g_at_target_since[idx]    = 0;
+    }
+  } else {
+    g_open_pending_since[idx] = 0;
+  }
 }
 
 // ===================== THERMAL CONTROL =====================
@@ -463,6 +575,7 @@ static void printStatus() {
     Serial.print(F(":EN=")); Serial.print(cfg.laser[i].enabled);
     Serial.print(F(",MA=")); Serial.print(lrt[i].ramp_ma, 2);
     Serial.print(F("/")); Serial.print(cfg.laser[i].target_ma, 2);
+    if (g_fault_latched[i]) Serial.print(F(",FAULT=OPEN"));
   }
   // Thermal
   for (uint8_t i = 0; i < 2; i++) {
@@ -485,7 +598,13 @@ static void handleLaser(const char *rest) {
     int v = atoi(rest + 4);
     if (v) {
       cfg.laser_armed = 1;
-      for (uint8_t i = 0; i < LASER_NUM_CH; i++) { cfg.laser[i].enabled = 0; lrt[i].ramp_ma = 0.0f; }
+      for (uint8_t i = 0; i < LASER_NUM_CH; i++) {
+        cfg.laser[i].enabled     = 0;
+        lrt[i].ramp_ma           = 0.0f;
+        g_open_pending_since[i]  = 0;
+        g_at_target_since[i]     = 0;
+        g_fault_latched[i]       = 0;
+      }
       mcp_fast_write(0, 0, 0, 0);
       digitalWrite(KILL_PIN, HIGH);
     } else { laserForceOff(); }
@@ -531,8 +650,15 @@ static void handleLaser(const char *rest) {
 
   if (strcmp(sub, "EN?") == 0) { Serial.println(cfg.laser[idx].enabled); return; }
   if (strncmp(sub, "EN ", 3) == 0) {
-    cfg.laser[idx].enabled = atoi(sub + 3) ? 1 : 0;
+    uint8_t newEn = atoi(sub + 3) ? 1 : 0;
+    // Re-enabling a channel silently clears the fault latch — the GUI sees
+    // the state change via the next FAULT? poll. No unsolicited print here
+    // because it would get parsed as this command's reply instead of "OK".
+    if (newEn) g_fault_latched[idx] = 0;
+    cfg.laser[idx].enabled = newEn;
     lrt[idx].ramp_ma = 0.0f;
+    g_open_pending_since[idx] = 0;
+    g_at_target_since[idx]    = 0;
     Serial.println(F("OK")); return;
   }
   if (strcmp(sub, "MA?") == 0) { Serial.println(cfg.laser[idx].target_ma, 3); return; }
@@ -541,6 +667,10 @@ static void handleLaser(const char *rest) {
     if (v < 0.0f) v = 0.0f;
     if (v > I_MAX_MA) v = I_MAX_MA;
     cfg.laser[idx].target_ma = v;
+    // Target changed — reset open-detect settling clock so we don't trip on
+    // a valid ramp-down before the new target is reached.
+    g_at_target_since[idx]    = 0;
+    g_open_pending_since[idx] = 0;
     Serial.println(F("OK")); return;
   }
   if (strcmp(sub, "RAMP?") == 0) { Serial.println(cfg.laser[idx].ramp_ms); return; }
@@ -552,19 +682,19 @@ static void handleLaser(const char *rest) {
     cfg.laser[idx].ramp_ms = (uint16_t)ms;
     Serial.println(F("OK")); return;
   }
+  // Fault state: 1 if the open-diode detector auto-disabled this channel
+  // since the last explicit re-enable. Cleared by re-enabling, RESETCFG,
+  // or FAULT:CLEAR.
+  if (strcmp(sub, "FAULT?") == 0) { Serial.println(g_fault_latched[idx]); return; }
+  if (strcmp(sub, "FAULT:CLEAR") == 0) {
+    g_fault_latched[idx] = 0;
+    Serial.println(F("OK")); return;
+  }
   // Feedback ADC: read measured current through sense resistor
   // Reports 0 when laser is disarmed (ADC inputs float with kill FET off)
   if (strcmp(sub, "FB?") == 0) {
     if (!cfg.laser_armed) { Serial.println(F("0.000")); return; }
-    analogReference(INTERNAL);
-    analogRead(FB_PIN[idx]);          // throwaway after ref switch
-    delayMicroseconds(ADC_QUIET_US);
-    float adc = sampleAdc(FB_PIN[idx]);
-    analogReference(DEFAULT);
-    analogRead(TH1_PIN);              // throwaway to resettle
-    float v   = adc * FB_VREF / 1023.0f;
-    float ma  = v / FB_RSENSE * 1000.0f;
-    Serial.println(ma, 3); return;
+    Serial.println(sampleLaserFbMa(idx), 3); return;
   }
   if (strcmp(sub, "FB:RAW?") == 0) {
     if (!cfg.laser_armed) { Serial.println(F("0.0")); return; }
@@ -654,7 +784,7 @@ static void handleCommand(char *line) {
   if (*s == ':') s++;
 
   if (strcmp(s, "*IDN?") == 0 || strcmp(s, "IDN?") == 0) {
-    Serial.print(F("STONEDCODER,LASER-THERMAL-NANO,7.0,(MCP="));
+    Serial.print(F("STONEDCODER,LASER-THERMAL-NANO,7.1,(MCP="));
     Serial.print(g_mcp_ok ? F("OK") : F("MISS"));
     Serial.println(F(")"));
     return;
@@ -700,13 +830,13 @@ void setup() {
   resetRuntime();
   startupMs = millis();
 
-  Serial.print(F("LASER-THERMAL-NANO,7.0,MCP="));
+  Serial.print(F("LASER-THERMAL-NANO,7.1,MCP="));
   Serial.print(g_mcp_ok ? F("OK") : F("MISS"));
   Serial.println(F(" READY"));
 }
 
 void loop() {
-  static uint32_t lastLaser = 0, lastTherm = 0;
+  static uint32_t lastLaser = 0, lastTherm = 0, lastOpen = 0;
   uint32_t now = millis();
 
   pollSerial();
@@ -716,6 +846,13 @@ void loop() {
     uint32_t dt = now - lastLaser;
     lastLaser = now;
     laserTick(dt);
+  }
+
+  // Open-diode / lost-current fault detection — one channel per tick,
+  // ~5Hz total so each channel is sampled roughly every 800ms.
+  if ((now - lastOpen) >= OPEN_DETECT_MS) {
+    lastOpen = now;
+    openDetectTick();
   }
 
   // Thermal control at 4Hz

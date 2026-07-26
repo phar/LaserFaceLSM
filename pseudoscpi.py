@@ -12,13 +12,14 @@ VID_RP2040   = 0x2E8A
 VID_ARDUINO1 = 0x2341
 VID_ARDUINO2 = 0x2A03
 VID_CH340    = 0x1A86
+VID_FTDI     = 0x0403
 
 class PseudoSCPIDevice():
     # Subclasses should override this with the exact *IDN? reply they expect.
     # Example:
     #   device_ident = "STONEDCODER,LASER-DRIVER,MCP4728,FW1.0"
     device_ident: str = ""
-    ALLOWED_VIDS = {VID_RP2040, VID_ARDUINO1, VID_ARDUINO2, VID_CH340}
+    ALLOWED_VIDS = {VID_RP2040, VID_ARDUINO1, VID_ARDUINO2, VID_CH340, VID_FTDI}
 
 
     def __init__(self, port, baud=BAUDRATE, timeout=1.0):

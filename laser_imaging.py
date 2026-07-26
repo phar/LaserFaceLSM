@@ -19,7 +19,9 @@ class GalvoOptics(PseudoSCPIDevice):
     limits =  {"XCENTER":(0,65535),"YCENTER":(0,65535),"XMIN":(0,65535), "XMAX":(0,65535), "YMIN":(0,65535), "YMAX":(0,65535), "XSIZE":(0,65535),"YSIZE":(0,65535),"XSTEP":(1,100), "YSTEP":(1,100), "PITCH":((1,100),(1,100)), "DWELL":(0,10000), "INTEGRATION_MODE":["SUM","MEAN"],"LASER":["ON","OFF"], "MOD_FREQ":(0,1000000), "MOD_WAVE":["SINE","TRIANGLE","SQUARE1","SQUARE2"], "SCAN_CHANNELS":(1,7)}
     continuous_active = False
     update_every = 4
-    device_ident = "Galvo Optics 1.0"
+    # Substring-matched against *IDN?. Use the family prefix so this matches both
+    # Gen1 ("Galvo Optics 1.0") and Gen2 ("Galvo Optics Gen2 1.0,(DDS=...)").
+    device_ident = "Galvo Optics"
     config_file = "optics.conf"
     roi_lock = threading.Lock()
     param_lock = threading.Lock()
@@ -323,7 +325,10 @@ class GalvoOptics(PseudoSCPIDevice):
         self.send_cmd(f"XY {x} {y}")
 
     def read_power(self) -> int:
-        """Read transmit sense ADC (A1). Returns raw 12-bit value."""
+        """Read the transmit power sensor via POWER?. Returns raw 12-bit value.
+        NOTE: the physical pin POWER? reads is set in firmware; see the POWER?
+        handler. Transmit power is wired to A2 — firmware must read A2 for this
+        to be correct (older firmware read A1 = lock-in)."""
         ret = self.send_cmd("POWER?", True)
         return int(ret.strip())
 

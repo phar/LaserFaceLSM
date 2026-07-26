@@ -33,6 +33,45 @@ from multiturn_dial import MultiTurnDial
 from frame_grabber import FrameGrabber
 
 
+# ---------------------------------------------------------------------------
+# ADC channel labels — resolved PER CONNECTED BOARD.
+# Keyed by PHYSICAL ADC channel index (0=A0, 1=A1, 2=A2). The SCAN:CHAN bitmask
+# (bit i = channel i), the driver's _last_frames dict keys, and the display-mode
+# combo index are ALL keyed by this same physical index on every board — ONLY the
+# human-readable label differs between boards.
+#
+# Gen1 and Gen2 wire the channels differently, and the GUI must serve both:
+#   Gen1 (legacy fw + wiring): A0=Return, A1=Transmit, A2=Lock-in
+#   Gen2 (current wiring):     A0=Return, A1=Lock-in,  A2=Transmit
+# Labels are chosen from *IDN? at connect time. A firmware self-report
+# (CHAN:NAMES? -> "Return,Lock-in,Transmit") overrides everything if present,
+# so a future gen2 rewiring only needs a firmware string change, not a GUI edit.
+CHANNEL_LABELS_GEN1 = {0: "Return", 1: "Transmit", 2: "Lock-in"}
+CHANNEL_LABELS_GEN2 = {0: "Return", 1: "Lock-in", 2: "Transmit"}
+CHANNEL_LABELS_DEFAULT = CHANNEL_LABELS_GEN1  # safe default before a board is known
+
+
+def resolve_channel_labels(idn="", names_reply=None):
+    """Pick the physical-channel->label map for the connected board.
+    Priority: firmware CHAN:NAMES? self-report > *IDN? generation > default."""
+    if names_reply and isinstance(names_reply, str):
+        s = names_reply.strip()
+        # accept "CHAN:NAMES Return,Lock-in,Transmit" or a bare CSV
+        if ":" in s and "," in s.split(":", 1)[1]:
+            s = s.split(":", 1)[1]
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+        if len(parts) >= 3:
+            return {i: parts[i] for i in range(3)}
+    if "Gen2" in (idn or ""):
+        return dict(CHANNEL_LABELS_GEN2)
+    return dict(CHANNEL_LABELS_DEFAULT)
+
+
+def chan_label(labels, i):
+    """Human-readable label for physical ADC channel i, e.g. 'A0 — Return'."""
+    return f"A{i} — {labels.get(i, f'Ch{i}')}"
+
+
 @dataclass
 class ScriptContext:
     app: QtWidgets.QApplication
@@ -58,8 +97,13 @@ class MplCanvas(FigureCanvas):
 
 
 class _LaserFBPoller(QtCore.QThread):
-    """Background thread: polls laser current feedback every 2s without blocking UI."""
-    updated = QtCore.pyqtSignal(dict)  # {1: mA, 2: mA, 3: mA, 4: mA}
+    """Background thread: polls laser current feedback + fault state every 2s
+    without blocking the UI.
+
+    Emits updated(dict) with shape:
+      { 1: {"fb": mA_or_None, "fault": bool}, 2: {...}, 3: {...}, 4: {...} }
+    """
+    updated = QtCore.pyqtSignal(dict)
 
     def __init__(self, driver):
         super().__init__()
@@ -73,11 +117,23 @@ class _LaserFBPoller(QtCore.QThread):
             if not self._paused and self.driver and self.driver.is_connected():
                 data = {}
                 for ch in range(1, 5):
+                    fb = None
+                    fault = False
                     try:
                         r = self.driver.send_cmd(f"LASER:CH{ch}:FB?", True)
-                        data[ch] = float(r.strip())
-                    except:
-                        data[ch] = None
+                        fb = float(r.strip())
+                    except Exception:
+                        pass
+                    try:
+                        # Firmware ≥ 7.1: FAULT? returns "1" when the open-diode
+                        # detector has auto-disabled the channel since the last
+                        # re-enable. Older firmware returns "ERR" — treat that
+                        # as "no fault".
+                        r = self.driver.send_cmd(f"LASER:CH{ch}:FAULT?", True)
+                        fault = r.strip() == "1"
+                    except Exception:
+                        pass
+                    data[ch] = {"fb": fb, "fault": fault}
                 if data:
                     self.updated.emit(data)
             self.msleep(2000)
@@ -349,11 +405,6 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
         self._act_auto_levels.setChecked(True)
         self._act_auto_levels.setToolTip("Auto-stretch histogram to data percentiles each frame")
         self._act_auto_levels.toggled.connect(self._on_auto_levels_toggled)
-
-    def _on_auto_levels_toggled(self, v):
-        self._auto_levels = v
-        if v and self.disp_frame is not None:
-            self.histogram.set_frame(self.disp_frame, auto=True)
         file_menu.addAction(self._act_auto_levels)
         self._auto_levels = True
 
@@ -883,9 +934,11 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
         # ADC channel selection
         right_layout.addWidget(QtWidgets.QLabel("Scan Channels"))
         chan_mask = int(self.galvo.params.get("SCAN_CHANNELS", 1))
-        self.ch0_check = QtWidgets.QCheckBox("A0 — Return")
-        self.ch1_check = QtWidgets.QCheckBox("A1 — Transmit")
-        self.ch2_check = QtWidgets.QCheckBox("A2 — Lock-in")
+        # Per-board labels; refreshed from the device on connect (_refresh_channel_labels).
+        self._chan_labels = dict(CHANNEL_LABELS_DEFAULT)
+        self.ch0_check = QtWidgets.QCheckBox(chan_label(self._chan_labels, 0))
+        self.ch1_check = QtWidgets.QCheckBox(chan_label(self._chan_labels, 1))
+        self.ch2_check = QtWidgets.QCheckBox(chan_label(self._chan_labels, 2))
         self.ch0_check.setChecked(bool(chan_mask & 1))
         self.ch1_check.setChecked(bool(chan_mask & 2))
         self.ch2_check.setChecked(bool(chan_mask & 4))
@@ -908,7 +961,7 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
         disp_row = QtWidgets.QHBoxLayout()
         disp_row.addWidget(QtWidgets.QLabel("Display:"))
         self.display_mode = QtWidgets.QComboBox()
-        self.display_mode.addItems(["A0 — Return", "A1 — Transmit", "A2 — Lock-in", "Difference (N - N-1)"])
+        self.display_mode.addItems([chan_label(self._chan_labels, 0), chan_label(self._chan_labels, 1), chan_label(self._chan_labels, 2), "Difference (N - N-1)"])
         disp_row.addWidget(self.display_mode)
         right_layout.addLayout(disp_row)
 
@@ -970,6 +1023,14 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
             btn.blockSignals(True)
             btn.setChecked(enabled)
             btn.setText("On" if enabled else "Off")
+            # Clear fault styling immediately on any explicit enable/disable —
+            # don't make the user wait 2s for the next FB poll to refresh it.
+            if getattr(btn, "_in_fault", False):
+                btn.setStyleSheet("")
+                btn.setToolTip("")
+                btn._in_fault = False
+                if hasattr(self, "_fault_announced_for_ch"):
+                    self._fault_announced_for_ch.pop(ch, None)
             btn.blockSignals(False)
             
     def refresh_laser_channel_labels(self):
@@ -983,11 +1044,64 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
                 lbl.setText(cfg.get(f"CH{ch}_LABEL", f"CH{ch}"))
 
     def _update_laser_fb_labels(self, data: dict):
-        """Update main window current labels with measured feedback values."""
-        for ch, ma in data.items():
+        """Update main window current labels with measured feedback values and
+        surface any open-diode faults the firmware has latched."""
+        for ch, info in data.items():
+            # Accept both old (float) and new (dict) shapes for safety.
+            if isinstance(info, dict):
+                ma = info.get("fb")
+                fault = bool(info.get("fault", False))
+            else:
+                ma = info
+                fault = False
+
             lbl = self.current_labels.get(ch)
             if lbl and ma is not None:
                 lbl.setText(f"{ma:.1f} mA")
+
+            btn = self.enable_buttons.get(ch)
+            if btn is None:
+                continue
+
+            if fault:
+                # Firmware auto-disabled this channel (open diode detected).
+                # Reflect that in the button: un-check, red, obvious call to
+                # action. Use blockSignals so we don't fire a fake "click"
+                # while programmatically setChecked(False).
+                if btn.isChecked() or not getattr(btn, "_in_fault", False):
+                    btn.blockSignals(True)
+                    btn.setChecked(False)
+                    btn.blockSignals(False)
+                btn.setText("⚠ FAULT — Re-enable")
+                btn.setToolTip(
+                    "Firmware detected no current flowing with this channel "
+                    "enabled (open diode or disconnected cable) and disabled "
+                    "it to protect the laser.\n\n"
+                    "Click to re-enable — this will ramp from 0 mA."
+                )
+                btn.setStyleSheet(
+                    "QPushButton { background-color: #a02020; color: white; "
+                    "font-weight: bold; border: 1px solid #600; }"
+                    "QPushButton:hover { background-color: #c03030; }"
+                )
+                btn._in_fault = True
+                # Also surface on the status bar so a blinking-light type alert
+                # is visible even if the user is scrolled away from the laser
+                # panel. Don't spam if we've already announced this.
+                if not getattr(self, "_fault_announced_for_ch", {}).get(ch):
+                    self._set_status(f"⚠ Laser CH{ch}: auto-disabled (open diode)")
+                    if not hasattr(self, "_fault_announced_for_ch"):
+                        self._fault_announced_for_ch = {}
+                    self._fault_announced_for_ch[ch] = True
+            else:
+                # Healthy: clear fault styling if it was previously set.
+                if getattr(btn, "_in_fault", False):
+                    btn.setStyleSheet("")
+                    btn.setText("On" if btn.isChecked() else "Off")
+                    btn.setToolTip("")
+                    btn._in_fault = False
+                    if hasattr(self, "_fault_announced_for_ch"):
+                        self._fault_announced_for_ch.pop(ch, None)
 
     def set_laser_current_ma(self, ch: int, ma: float):
         # clamp in GUI if you want, or just trust caller
@@ -1041,6 +1155,11 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
             self.histogram._user_dragged = False
         self.im.set_clim(vmin=low, vmax=high)
         self.canvas.draw_idle()
+
+    def _on_auto_levels_toggled(self, v):
+        self._auto_levels = v
+        if v and self.disp_frame is not None:
+            self.histogram.set_frame(self.disp_frame, auto=True)
 
     def attach_roi_context_menu(self, canvas, selector: "RectangleSelector"):
         self._roi_selector = selector  # keep reference
@@ -1495,9 +1614,9 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
                 warn = f"\n\n⚠️  A0 offset {offsets[0]} is high — park position may not be dark.\nConsider adjusting PARK:XY or checking beam path."
             QMessageBox.information(self, "Dark Frame Captured",
                 f"Per-channel offsets set in firmware:\n"
-                f"  A0 (return):   {offsets[0]} ADC\n"
-                f"  A1 (transmit): {offsets[1]} ADC\n"
-                f"  A2 (lock-in):  {offsets[2]} ADC{warn}")
+                f"  {chan_label(self._chan_labels, 0)}: {offsets[0]} ADC\n"
+                f"  {chan_label(self._chan_labels, 1)}: {offsets[1]} ADC\n"
+                f"  {chan_label(self._chan_labels, 2)}: {offsets[2]} ADC{warn}")
         except Exception:
             QMessageBox.warning(self, "Dark Frame Failed",
                 f"Could not parse reply: {reply!r}\n\nCheck firmware version supports DARK:AUTO.")
@@ -1542,6 +1661,36 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
         """Called when a frame completes — reset progress bar."""
         self.progress.setValue(0)
 
+    def _refresh_channel_labels(self):
+        """Re-resolve ADC channel labels for the connected board and update the UI.
+        Only label text changes — physical-channel indexing (mask bits, frame keys,
+        display index) is identical across boards. Safe if the device doesn't
+        support CHAN:NAMES? (falls back to *IDN?-based mapping)."""
+        if self.galvo is None:
+            return
+        idn = getattr(self.galvo, "ident", "") or ""
+        names = None
+        try:
+            r = self.galvo.send_cmd("CHAN:NAMES?", expect_reply=True)
+            names = r if isinstance(r, str) else None
+        except Exception:
+            names = None  # unsupported / timeout -> IDN-based fallback
+        self._chan_labels = resolve_channel_labels(idn, names)
+        self.ch0_check.setText(chan_label(self._chan_labels, 0))
+        self.ch1_check.setText(chan_label(self._chan_labels, 1))
+        self.ch2_check.setText(chan_label(self._chan_labels, 2))
+        idx = self.display_mode.currentIndex()
+        self.display_mode.blockSignals(True)
+        self.display_mode.clear()
+        self.display_mode.addItems([
+            chan_label(self._chan_labels, 0),
+            chan_label(self._chan_labels, 1),
+            chan_label(self._chan_labels, 2),
+            "Difference (N - N-1)",
+        ])
+        self.display_mode.setCurrentIndex(idx if 0 <= idx < 4 else 0)
+        self.display_mode.blockSignals(False)
+
     def _on_optics_toggle(self, checked):
         if self.galvo is None:
             self._sync_connect_ui()
@@ -1558,6 +1707,7 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
                 self.galvo.reconnect(dev)
                 # Park beam immediately on connect — safe for biological samples
                 self.galvo.send_cmd("PARK")
+                self._refresh_channel_labels()  # pick A0/A1/A2 labels for this board
                 self._set_status(f"Optics connected: {dev}")
             except Exception as e:
                 self._set_status(f"Optics connect error: {e}")
@@ -1745,8 +1895,9 @@ class MicroscopeViewer(QtWidgets.QMainWindow):
 
         except Exception:
             tb = traceback.format_exc()
-            QtWidgets.QMessageBox.critical(self, "Script error", tb)
-            self.statusBar().showMessage("Script error (see dialog)", 5000)
+            QtWidgets.QMessageBox.warning(self, "Script Crashed",
+                f"The script has crashed:\n\n{os.path.basename(path)}\n\n{tb[-500:]}")
+            self.statusBar().showMessage("Script crashed (see dialog)", 5000)
 
     def _set_integ(self, integ_mode):
         self.integ_mode = integ_mode
@@ -2752,6 +2903,14 @@ def main():
     win = MicroscopeViewer()
     win.resize(1400, 800)
     win.show()
+
+    # Install global exception hook AFTER startup so init errors propagate normally
+    def _global_exception_hook(exc_type, exc_value, exc_tb):
+        tb_str = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        QtWidgets.QMessageBox.warning(None, "Script Crashed",
+            f"A script has crashed:\n\n{tb_str[-500:]}")
+    sys.excepthook = _global_exception_hook
+
     sys.exit(app.exec_())
 
 
